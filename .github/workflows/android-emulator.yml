@@ -1,6 +1,15 @@
 name: Android Emulator Test
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "lib/**"
+      - "android/**"
+      - "assets/**"
+      - "integration_test/**"
+      - "pubspec.yaml"
+      - "pubspec.lock"
   workflow_dispatch:
     inputs:
       api_level:
@@ -23,6 +32,9 @@ on:
         default: true
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: android-emulator-${{ github.ref }}
   cancel-in-progress: true
@@ -34,7 +46,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Detect Flutter Android project
         id: check
@@ -43,7 +55,7 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::pubspec.yaml veya android/ klasörü henüz yok. Flutter projesi eklendiğinde emülatör testi çalışacaktır."
+            echo "::notice::pubspec.yaml veya android/ klasörü henüz yok. Önce 'Bootstrap Flutter Project' iş akışını çalıştırın."
           fi
 
       - name: Enable KVM group permissions
@@ -55,7 +67,7 @@ jobs:
 
       - name: Set up Java 17
         if: steps.check.outputs.ready == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -75,14 +87,15 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         run: flutter build apk --debug
 
-      - name: Start emulator, test & capture screenshot/video
+      - name: Start emulator, test & capture diagnostics
         if: steps.check.outputs.ready == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          RECORD_VIDEO: ${{ inputs.record_video }}
-          RUN_INTEGRATION_TESTS: ${{ inputs.run_integration_tests }}
+          API_LEVEL: ${{ inputs.api_level || '34' }}
+          RECORD_VIDEO: ${{ github.event_name != 'workflow_dispatch' || inputs.record_video }}
+          RUN_INTEGRATION_TESTS: ${{ github.event_name != 'workflow_dispatch' || inputs.run_integration_tests }}
         with:
-          api-level: ${{ inputs.api_level }}
+          api-level: ${{ inputs.api_level || '34' }}
           target: google_apis
           arch: x86_64
           profile: Pixel 6
@@ -94,9 +107,10 @@ jobs:
             mkdir -p emulator-artifacts
 
             APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
+            adb logcat -c || true
             adb install -r "$APK_PATH"
 
-            # Determine app package and launch activity dynamically
+            # Detect package name dynamically from Gradle config
             PKG="$(awk -F'"' '/applicationId[[:space:]]*=/{print $2; exit}' android/app/build.gradle android/app/build.gradle.kts 2>/dev/null || true)"
             if [ -z "$PKG" ]; then
               PKG="$(awk '/applicationId[[:space:]]+/{gsub(/["'"'"']/, "", $2); print $2; exit}' android/app/build.gradle 2>/dev/null || true)"
@@ -106,9 +120,14 @@ jobs:
             fi
             echo "Detected package: $PKG"
 
+            INTEGRATION_STATUS="skipped"
             if [ "$RUN_INTEGRATION_TESTS" = "true" ] && [ -d integration_test ]; then
               echo "Running integration tests..."
-              flutter test integration_test
+              if flutter test integration_test; then
+                INTEGRATION_STATUS="passed"
+              else
+                INTEGRATION_STATUS="failed"
+              fi
             fi
 
             echo "Launching $PKG..."
@@ -118,15 +137,78 @@ jobs:
             echo "Capturing screenshot..."
             adb exec-out screencap -p > emulator-artifacts/screenshot.png
 
+            VIDEO_CAPTURED="false"
             if [ "$RECORD_VIDEO" = "true" ]; then
               echo "Recording 15s video..."
-              adb shell screenrecord --time-limit 15 /sdcard/andromeda-demo.mp4 || true
-              adb pull /sdcard/andromeda-demo.mp4 emulator-artifacts/andromeda-demo.mp4 || true
+              if adb shell screenrecord --time-limit 15 /sdcard/andromeda-demo.mp4; then
+                if adb pull /sdcard/andromeda-demo.mp4 emulator-artifacts/andromeda-demo.mp4; then
+                  VIDEO_CAPTURED="true"
+                fi
+              fi
             fi
 
-      - name: Upload emulator artifacts (screenshot & video)
+            echo "Capturing logcat diagnostics..."
+            adb logcat -d -t 500 > emulator-artifacts/logcat.txt || true
+
+            # Check if app process is still running and count fatal/flutter errors
+            APP_PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' || true)"
+            FATAL_COUNT="$(grep -cE 'FATAL EXCEPTION|E/AndroidRuntime|E/flutter' emulator-artifacts/logcat.txt || true)"
+
+            PKG="$PKG" \
+            INTEGRATION_STATUS="$INTEGRATION_STATUS" \
+            APP_PID="$APP_PID" \
+            FATAL_COUNT="$FATAL_COUNT" \
+            VIDEO_CAPTURED="$VIDEO_CAPTURED" \
+            python3 - <<'PY'
+            import json, os, datetime
+
+            screenshot = "emulator-artifacts/screenshot.png"
+            video = "emulator-artifacts/andromeda-demo.mp4"
+            logcat = "emulator-artifacts/logcat.txt"
+
+            report = {
+                "workflow": "android-emulator",
+                "package": os.environ.get("PKG", ""),
+                "api_level": os.environ.get("API_LEVEL"),
+                "sha": os.environ.get("GITHUB_SHA"),
+                "run_id": os.environ.get("GITHUB_RUN_ID"),
+                "integration_tests": os.environ.get("INTEGRATION_STATUS", "skipped"),
+                "app_running": bool(os.environ.get("APP_PID", "")),
+                "fatal_or_flutter_error_lines": int(os.environ.get("FATAL_COUNT", "0") or 0),
+                "screenshot_bytes": os.path.getsize(screenshot) if os.path.exists(screenshot) else 0,
+                "video_captured": os.environ.get("VIDEO_CAPTURED") == "true" and os.path.exists(video),
+                "logcat_bytes": os.path.getsize(logcat) if os.path.exists(logcat) else 0,
+                "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            with open("emulator-artifacts/emulator-report.json", "w") as f:
+                json.dump(report, f, indent=2)
+
+            lines = [
+                "## Android Emulator Report",
+                f"- **Package:** `{report['package']}` (API {report['api_level']})",
+                f"- **App running:** `{report['app_running']}`",
+                f"- **Integration tests:** `{report['integration_tests']}`",
+                f"- **Fatal/Flutter error lines:** `{report['fatal_or_flutter_error_lines']}`",
+                f"- **Screenshot bytes:** `{report['screenshot_bytes']}`",
+                f"- **Video captured:** `{report['video_captured']}`",
+            ]
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as sf:
+                sf.write("\n".join(lines) + "\n")
+            print(json.dumps(report, indent=2))
+            PY
+
+            if [ "$INTEGRATION_STATUS" = "failed" ]; then
+              echo "::error::Integration tests failed."
+              exit 1
+            fi
+            if [ -z "$APP_PID" ]; then
+              echo "::error::App process ($PKG) is not running after launch! Check logcat.txt."
+              exit 1
+            fi
+
+      - name: Upload emulator artifacts (report, logcat, screenshot & video)
         if: always() && steps.check.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: andromeda-emulator-artifacts
           path: emulator-artifacts/*

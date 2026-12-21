@@ -3,6 +3,7 @@ name: Android Build (APK / AAB)
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -21,6 +22,9 @@ on:
           - debug
           - release
 
+permissions:
+  contents: read
+
 concurrency:
   group: android-build-${{ github.ref }}
   cancel-in-progress: true
@@ -35,7 +39,7 @@ jobs:
       has_test: ${{ steps.check.outputs.has_test }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Detect Flutter files
         id: check
@@ -44,7 +48,7 @@ jobs:
             echo "has_pubspec=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_pubspec=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::pubspec.yaml henüz bulunamadı. Flutter projesi eklendiğinde Android build otomatik çalışacaktır."
+            echo "::notice::pubspec.yaml henüz bulunamadı. Önce 'Bootstrap Flutter Project' iş akışını çalıştırın."
           fi
           if [ -d android ]; then
             echo "has_android=true" >> "$GITHUB_OUTPUT"
@@ -62,12 +66,15 @@ jobs:
     needs: check-project
     if: needs.check-project.outputs.has_pubspec == 'true' && needs.check-project.outputs.has_android == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      apk_artifact: ${{ steps.meta.outputs.apk_artifact }}
+      aab_built: ${{ steps.meta.outputs.aab_built }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -78,8 +85,14 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Show Flutter version
-        run: flutter --version
+      - name: Record environment
+        id: envinfo
+        run: |
+          FLUTTER_VER="$(flutter --version --machine | python3 -c 'import sys,json; print(json.load(sys.stdin)["frameworkVersion"])')"
+          DART_VER="$(flutter --version --machine | python3 -c 'import sys,json; print(json.load(sys.stdin)["dartSdkVersion"])')"
+          echo "flutter_version=$FLUTTER_VER" >> "$GITHUB_OUTPUT"
+          echo "dart_version=$DART_VER" >> "$GITHUB_OUTPUT"
+          echo "Flutter $FLUTTER_VER / Dart $DART_VER"
 
       - name: Install dependencies
         run: flutter pub get
@@ -91,9 +104,27 @@ jobs:
         if: needs.check-project.outputs.has_test == 'true'
         run: flutter test
 
+      - name: Determine build parameters
+        id: meta
+        env:
+          INPUT_MODE: ${{ inputs.build_mode }}
+          INPUT_AAB: ${{ inputs.build_aab }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            MODE="release"
+            AAB="true"
+          else
+            MODE="${INPUT_MODE:-debug}"
+            AAB="${INPUT_AAB:-false}"
+          fi
+          echo "build_mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "apk_artifact=andromeda-apk-$MODE" >> "$GITHUB_OUTPUT"
+          echo "aab_built=$AAB" >> "$GITHUB_OUTPUT"
+
       - name: Build APK
         env:
-          BUILD_MODE: ${{ inputs.build_mode || 'debug' }}
+          BUILD_MODE: ${{ steps.meta.outputs.build_mode }}
         run: |
           if [ "$BUILD_MODE" = "release" ]; then
             flutter build apk --release
@@ -101,23 +132,116 @@ jobs:
             flutter build apk --debug
           fi
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Build AAB
+        if: steps.meta.outputs.aab_built == 'true'
+        run: flutter build appbundle --release
+
+      - name: Generate machine-readable build summary
+        if: always()
+        env:
+          FLUTTER_VER: ${{ steps.envinfo.outputs.flutter_version }}
+          DART_VER: ${{ steps.envinfo.outputs.dart_version }}
+          BUILD_MODE: ${{ steps.meta.outputs.build_mode }}
+          AAB_BUILT: ${{ steps.meta.outputs.aab_built }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, datetime
+
+          apks = []
+          for p in sorted(glob.glob("build/app/outputs/flutter-apk/*.apk")):
+              apks.append({"path": p, "bytes": os.path.getsize(p)})
+          aabs = []
+          for p in sorted(glob.glob("build/app/outputs/bundle/release/*.aab")):
+              aabs.append({"path": p, "bytes": os.path.getsize(p)})
+
+          report = {
+              "workflow": "android-build",
+              "status": os.environ.get("JOB_STATUS"),
+              "sha": os.environ.get("GITHUB_SHA"),
+              "ref": os.environ.get("GITHUB_REF"),
+              "run_id": os.environ.get("GITHUB_RUN_ID"),
+              "build_mode": os.environ.get("BUILD_MODE"),
+              "flutter_version": os.environ.get("FLUTTER_VER"),
+              "dart_version": os.environ.get("DART_VER"),
+              "apks": apks,
+              "aabs": aabs,
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("build-summary.json", "w") as f:
+              json.dump(report, f, indent=2)
+
+          lines = [
+              "## Android Build Summary",
+              f"- **Status:** `{report['status']}`",
+              f"- **Commit:** `{report['sha'][:7]}`",
+              f"- **Mode:** `{report['build_mode']}`",
+              f"- **Flutter:** `{report['flutter_version']}` (Dart `{report['dart_version']}`)",
+          ]
+          for a in apks:
+              lines.append(f"- **APK:** `{a['path']}` ({a['bytes'] / (1024*1024):.2f} MB)")
+          for b in aabs:
+              lines.append(f"- **AAB:** `{b['path']}` ({b['bytes'] / (1024*1024):.2f} MB)")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as sf:
+              sf.write("\n".join(lines) + "\n")
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload build summary report
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: andromeda-apk-${{ inputs.build_mode || 'debug' }}
+          name: andromeda-build-report
+          path: build-summary.json
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.apk_artifact }}
           path: build/app/outputs/flutter-apk/*.apk
           retention-days: 14
           if-no-files-found: error
 
-      - name: Build AAB (optional)
-        if: inputs.build_aab == true
-        run: flutter build appbundle --release
-
       - name: Upload AAB artifact
-        if: inputs.build_aab == true
-        uses: actions/upload-artifact@v4
+        if: steps.meta.outputs.aab_built == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: andromeda-aab-release
           path: build/app/outputs/bundle/release/*.aab
           retention-days: 14
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-android
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build-android.outputs.apk_artifact }}
+          path: release-assets
+
+      - name: Download AAB
+        if: needs.build-android.outputs.aab_built == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: andromeda-aab-release
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --generate-notes --title "Andromeda $TAG"
+          fi

@@ -1,0 +1,94 @@
+name: Bootstrap Flutter Project
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: "Android/iOS paket öneki (org)"
+        required: false
+        default: "com.example"
+        type: string
+      project_name:
+        description: "Flutter proje adı (küçük harf, alt çizgi)"
+        required: false
+        default: "andromeda"
+        type: string
+      platforms:
+        description: "Oluşturulacak platformlar (virgülle ayrılmış)"
+        required: false
+        default: "android"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bootstrap-flutter
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Create Flutter Project Skeleton
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Skip if already initialized
+        id: check
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::pubspec.yaml zaten mevcut; bootstrap atlandı."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Flutter
+        if: steps.check.outputs.exists == 'false'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Flutter skeleton
+        if: steps.check.outputs.exists == 'false'
+        env:
+          ORG: ${{ inputs.org }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -e
+          mkdir -p /tmp/andromeda-preserve
+          [ -f README.md ] && cp README.md /tmp/andromeda-preserve/README.md
+          [ -f AGENTS.md ] && cp AGENTS.md /tmp/andromeda-preserve/AGENTS.md
+          [ -f .gitignore ] && cp .gitignore /tmp/andromeda-preserve/.gitignore
+
+          flutter create . \
+            --org "$ORG" \
+            --project-name "$PROJECT_NAME" \
+            --platforms "$PLATFORMS" \
+            --no-overwrite
+
+          # Keep custom repository documentation and comprehensive .gitignore
+          [ -f /tmp/andromeda-preserve/README.md ] && cp /tmp/andromeda-preserve/README.md README.md
+          [ -f /tmp/andromeda-preserve/AGENTS.md ] && cp /tmp/andromeda-preserve/AGENTS.md AGENTS.md
+          [ -f /tmp/andromeda-preserve/.gitignore ] && cp /tmp/andromeda-preserve/.gitignore .gitignore
+
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Commit and push Flutter skeleton
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Değişiklik yok."
+            exit 0
+          fi
+          git commit -m "feat: bootstrap Andromeda Flutter project via GitHub Actions"
+          git push origin HEAD:main
